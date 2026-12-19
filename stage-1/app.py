@@ -456,3 +456,224 @@ def apply_change(parsed, params):
         dep["windows"] = list(parsed["windows"])
     STATE["changes"].append({"deployment_id": dep_id, **copy.deepcopy(parsed)})
     return 200, {"deployment": deployment_view(dep_id)}
+
+
+def apply_token(parsed, params):
+    kind, team_id = parsed["target"]
+    if kind == "team" and team_id not in STATE["teams"]:
+        raise err404("unknown team")
+    if parsed["token"] in STATE["token_history"]:
+        raise ApiError(409, "token_taken", "token already held or held before")
+    if kind == "team":
+        STATE["teams"][team_id]["token"] = parsed["token"]
+        view = {"team_id": team_id, "day": parsed["day"]}
+    elif kind == "feed":
+        STATE["feed_token"] = parsed["token"]
+        view = {"role": "feed", "day": parsed["day"]}
+    else:
+        STATE["scanner_token"] = parsed["token"]
+        view = {"role": "scanner", "day": parsed["day"]}
+    STATE["token_history"].append(parsed["token"])
+    return 200, {"token": view}
+
+
+def compute_upgrades(day, slots):
+    """Best net-loss-reduction upgrade per deployment+package, top `slots`.
+
+    Candidates for different deployment+package pairs close disjoint exposure
+    sets, so ranking independent candidates by net benefit (weight closed
+    minus weight of exposures the target version would newly open) is optimal
+    for the day. Every candidate closes at least one open exposure, so taking
+    min(slots, candidates) satisfies rule 4.
+    """
+    if slots == 0:
+        return []
+    open_by_dep_pkg = {}
+    open_keys = set()
+    for record in STATE["exposures_open"]:
+        open_by_dep_pkg.setdefault((record["deployment_id"], record["package"]), []).append(record)
+        open_keys.add((record["deployment_id"], record["advisory_id"]))
+    advisories_by_pkg = {}
+    for adv in STATE["advisories"].values():
+        advisories_by_pkg.setdefault(adv["package"], []).append(adv)
+
+    candidates = []
+    for dep_id, dep in STATE["deployments"].items():
+        if day % 7 not in dep["windows"]:
+            continue
+        for pkg, current in dep["packages"].items():
+            open_records = open_by_dep_pkg.get((dep_id, pkg))
+            if not open_records:
+                continue
+            newer = [v for v in STATE["releases"].get(pkg, {})
+                     if version_tuple(v) > version_tuple(current)]
+            best = None
+            for target in newer:
+                closed = [r for r in open_records
+                          if not in_any_range(target, STATE["advisories"][r["advisory_id"]]["ranges"])]
+                if not closed:
+                    continue
+                closed_weight = sum(exposure_weight(r, day) for r in closed)
+                opened_weight = 0
+                for adv in advisories_by_pkg.get(pkg, []):
+                    if (dep_id, adv["advisory_id"]) in open_keys:
+                        continue
+                    if in_any_range(target, adv["ranges"]):
+                        w = dep["criticality"] * adv["severity"]
+                        if adv["exploited_day"] is not None and adv["exploited_day"] <= day:
+                            w *= 10
+                        opened_weight += w
+                net = closed_weight - opened_weight
+                rank = (net, closed_weight, -opened_weight, version_tuple(target))
+                if best is None or rank > best[0]:
+                    best = (rank, target, net, min(r["fix_by"] for r in closed))
+            if best is not None:
+                candidates.append({"deployment_id": dep_id, "package": pkg,
+                                   "version": best[1], "_net": best[2], "_fix_by": best[3]})
+    candidates.sort(key=lambda c: (-c["_net"], c["_fix_by"], c["deployment_id"], c["package"]))
+    return [{"deployment_id": c["deployment_id"], "package": c["package"], "version": c["version"]}
+            for c in candidates[:slots]]
+
+
+def apply_plan(parsed, params):
+    day, slots = parsed["day"], parsed["slots"]
+    if str(day) in STATE["plans"]:
+        raise ApiError(409, "already_planned", "a plan already exists for that day")
+    plan = {"day": day, "slots": slots, "upgrades": compute_upgrades(day, slots)}
+    STATE["plans"][str(day)] = copy.deepcopy(plan)
+    return 201, {"plan": plan}
+
+
+# ---------------------------------------------------------------------- reads
+def read_deployment(caller, params, query):
+    return 200, {"deployment": deployment_view(params["deployment_id"])}
+
+
+def read_advisory(caller, params, query):
+    return 200, {"advisory": advisory_view(STATE["advisories"][params["advisory_id"]])}
+
+
+def read_exposures(caller, params, query):
+    scope, kind, team_id = caller
+    dep_filter = query.get("deployment_id", [None])[0]
+    if dep_filter is not None:
+        dep = STATE["deployments"].get(dep_filter)
+        if dep is None or (kind == "team" and dep["team_id"] != team_id):
+            raise err404("unknown deployment")
+    limit_raw = query.get("limit", [None])[0]
+    if limit_raw is None:
+        limit = 100
+    elif re.fullmatch(r"[0-9]+", limit_raw) and 1 <= int(limit_raw) <= 500:
+        limit = int(limit_raw)
+    else:
+        raise err422("limit must be an integer 1-500")
+    after_raw = query.get("after", [None])[0]
+    after = None
+    if after_raw is not None:
+        parts = after_raw.split("/")
+        if len(parts) != 2 or not ID_RE.match(parts[0]) or not ID_RE.match(parts[1]):
+            raise err422("after must be two ids joined by /")
+        after = (parts[0], parts[1])
+    records = []
+    for record in STATE["exposures_open"]:
+        if dep_filter is not None and record["deployment_id"] != dep_filter:
+            continue
+        if kind == "team" and STATE["deployments"][record["deployment_id"]]["team_id"] != team_id:
+            continue
+        records.append(record)
+    records.sort(key=lambda r: (r["deployment_id"], r["advisory_id"]))
+    if after is not None:
+        records = [r for r in records if (r["deployment_id"], r["advisory_id"]) > after]
+    page = records[:limit]
+    return 200, {"exposures": [exposure_view(r) for r in page],
+                 "has_more": len(records) > limit}
+
+
+def read_summary(caller, params, query):
+    day = STATE["highest_day"]
+    records = STATE["exposures_open"]
+    return 200, {
+        "day": day,
+        "open_exposures": len(records),
+        "overdue": sum(1 for r in records if day > r["fix_by"]),
+        "exploited_open": sum(1 for r in records
+                              if STATE["advisories"][r["advisory_id"]]["exploited_day"] is not None),
+        "risk": sum(exposure_weight(r, day) for r in records),
+    }
+
+
+# --------------------------------------------------------------- reset / state
+def validate_reset_body(body):
+    require_obj(body)
+    exact_keys(body, ["teams", "deployments", "feed_token", "scanner_token", "ops_token"])
+    if not isinstance(body["teams"], list) or not isinstance(body["deployments"], list):
+        raise err422("teams and deployments must be lists")
+    teams = {}
+    tokens = []
+    for item in body["teams"]:
+        if not isinstance(item, dict):
+            raise err422("team entry must be an object")
+        exact_keys(item, ["team_id", "token"])
+        team_id = valid_id(item["team_id"])
+        if team_id in teams:
+            raise err422("duplicate team_id")
+        teams[team_id] = {"token": valid_token(item["token"])}
+        tokens.append(item["token"])
+    deployments = {}
+    for item in body["deployments"]:
+        if not isinstance(item, dict):
+            raise err422("deployment entry must be an object")
+        exact_keys(item, ["deployment_id", "team_id", "criticality", "windows"])
+        dep_id = valid_id(item["deployment_id"])
+        if dep_id in deployments:
+            raise err422("duplicate deployment_id")
+        if not isinstance(item["team_id"], str) or item["team_id"] not in teams:
+            raise err422("deployment team_id is not a listed team")
+        deployments[dep_id] = {
+            "team_id": item["team_id"],
+            "criticality": valid_criticality(item["criticality"]),
+            "windows": valid_windows(item["windows"]),
+            "packages": {},
+            "last_scan_day": None,
+        }
+    feed = valid_token(body["feed_token"])
+    scanner = valid_token(body["scanner_token"])
+    ops = valid_token(body["ops_token"])
+    tokens += [feed, scanner, ops]
+    if len(set(tokens)) != len(tokens):
+        raise err422("tokens must be unique")
+    state = empty_state()
+    state["teams"] = teams
+    state["deployments"] = deployments
+    state["feed_token"] = feed
+    state["scanner_token"] = scanner
+    state["ops_token"] = ops
+    state["token_history"] = list(tokens)
+    state["reset_data"] = copy.deepcopy(body)
+    return state
+
+
+def export_document():
+    return {"format": EXPORT_FORMAT, "version": 1, "state": copy.deepcopy(STATE)}
+
+
+def validate_import_body(body):
+    if not isinstance(body, dict) or body.get("format") != EXPORT_FORMAT \
+            or body.get("version") != 1 or not isinstance(body.get("state"), dict):
+        raise err422("not a document this service produced")
+    incoming = body["state"]
+    state = empty_state()
+    for key in state:
+        if key not in incoming:
+            raise err422("incomplete state document")
+        state[key] = incoming[key]
+    if not isinstance(state["teams"], dict) or not isinstance(state["deployments"], dict) \
+            or not isinstance(state["releases"], dict) or not isinstance(state["advisories"], dict) \
+            or not isinstance(state["exposures_open"], list) \
+            or not isinstance(state["exposures_closed"], list) \
+            or not isinstance(state["plans"], dict) or not isinstance(state["changes"], list) \
+            or not isinstance(state["scans"], list) or not isinstance(state["token_history"], list) \
+            or not isinstance(state["idempotency"], dict) or not is_int(state["highest_day"]) \
+            or state["highest_day"] < 0:
+        raise err422("malformed state document")
+    return copy.deepcopy(state)
