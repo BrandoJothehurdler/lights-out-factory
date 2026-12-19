@@ -25,12 +25,18 @@ processing/processed state, so the collaboration is auditable in the room log.
   build.
 
 ## Costs
-Model spend is reported in `usage.json` once the harness usage command has run;
-until then it is a placeholder and no cost figure is claimed. Delivery time is
-read from the room log.
+Each seat ran on model Muse Spark via the Muse subagent harness. The harness
+usage command reads only Claude Code and Codex session logs, so per-seat token
+counts are not available from that tool; harness and model are reported in
+`usage.json` and here instead, per the participant guide for other harnesses.
+No token or cost figure is claimed. Delivery time is read from the room log.
 
 ## Failure handling
 A bad result is caught by the Checker seat re-running the step's check against
-the brief, not by trusting the Builder's report. The first room run (a small
-smoke task) demonstrated the loop: Checker rejected an empty-input case,
-Builder reworked, Checker passed on evidence, Planner released.
+the brief, not by trusting the Builder's report. In the stage-1 run Checker
+rejected Builder's first delivery with a real bug: a nested-malformed import
+document was accepted and the summary endpoint then returned 500, persisting
+across restart. Builder reworked with deep import validation plus an export
+checksum, and Checker re-verified (smoke 87/87, adversarial probes) before
+passing. An earlier small smoke task showed the same loop: Checker rejected an
+empty-input case, Builder reworked, Checker passed, Planner released.

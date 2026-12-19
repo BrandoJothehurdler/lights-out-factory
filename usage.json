@@ -1,4 +1,1 @@
-{
-  "placeholder": true,
-  "note": "Replace with harness usage output before submission; seat model spend is described in FACTORY.md until then."
-}
+{"harness":"Muse subagent","model":"Muse Spark","note":"Seats ran as BAND remote agents driven through the BAND Agent API, each seat's reasoning done by a separate Muse subagent process. The harness usage command reads only Claude Code and Codex session logs, so per-seat token counts are not available from that tool; model and harness are reported here and in FACTORY.md instead, per the participant guide for other harnesses. No token or cost figure is claimed.","seats":["planner","builder","checker"]}
