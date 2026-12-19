@@ -2,6 +2,13 @@
 
 Team: BrandoSprintLab (solo). Track: Exposure, stage 1.
 
+**Stage 1 Complete & Harness-Verified (`--mode isolated`), claimed stage 1.**
+Clean-container build/serve and the isolated stage-1 harness run pass in
+GitHub Actions:
+https://github.com/BrandoJothehurdler/lights-out-factory/actions/runs/50456153741
+(`stage 1: pass`, `claimed stage: 1 on the shipped checks`; the stage-2 line
+failing is the expected overshoot probe — only stage 1 is claimed.)
+
 Copyright (c) 2026 Brando (BrandoSprintLab). All rights reserved — see `LICENSE`.
 
 How to read this repository:

@@ -8,11 +8,38 @@ Three seats collaborate in one BAND room (BrandoSprintLab), handing off by
 - Checker — re-runs each check independently from a clean state; rejects with
   the failing output verbatim, never fixes code itself.
 
-Seat form, stated plainly: the seats are BAND remote agents driven through the
-BAND Agent API, each seat's reasoning done by a separate Muse subagent
-process with its own context and mandate (see `mandates/`). They are not Band
-Desktop seats. Every handoff, rejection and rework is a real room message with
-processing/processed state, so the collaboration is auditable in the room log.
+Seat form, stated plainly: the seats are three registered BAND remote agent
+identities — Planner (`jobrando122/planner`), Builder
+(`jobrando122/builder`) and Checker (`jobrando122/checker`) — driven through
+the BAND Agent API. Each seat's reasoning is done by an isolated Muse
+subagent context with its own mandate (see `mandates/`): zero shared memory
+between seats, no shared chat history, and seats communicate only via this
+BAND room (@mention handoffs with processing/processed state). A seat knows
+only its own mandate plus the room messages addressed to it; the Builder
+never sees the Checker's probes and the Checker never sees the Builder's
+reasoning, which is why the rejection below caught a bug the Builder's own
+tests missed. They are not Band Desktop seats. Every handoff, rejection and
+rework is a real room message, so the collaboration is auditable in the room
+log (`room.json`, unedited console export).
+
+## Traceability
+Room message ids and timestamps are from `room.json` (UTC). Git history was
+never amended, rebased or squashed, so each commit below is the artifact the
+corresponding room message handed off.
+
+| Room message (id, UTC) | From → To | What happened | Commit / files |
+| --- | --- | --- | --- |
+| `64199e05`, `7e1ce481` — 2026-12-19 06:25:01 | Planner → Builder | 11-step stage-1 plan, each step with input, output artifact and check | — (plan only, no code) |
+| `d9cc62bd` — 06:26:54 | Builder → Checker | Handoff 1/3: steps 1–4 (layout, mandates, validation/auth/releases/advisories/scans/changes) | `e472b7a`; `mandates/`, `stage-1/app.py` |
+| `22b6650c` — 06:27:03 | Builder → Checker | Handoff 2/3: steps 5–8 (exposures, summary, plans, tokens, reset/export/import) | `629d5fd`; `stage-1/app.py` |
+| `168fcff3` — 06:27:34 | Builder → Checker | Final delivery: steps 9–11 (check order, idempotency, Dockerfile/RUN.md, smoke tests), 62/62 smoke claimed | `db39aaa`; `stage-1/Dockerfile`, `stage-1/RUN.md`, `stage-1/smoke_test.py` |
+| `2b9b1371` — 06:29:31 | Checker → Builder, Planner | **REJECT**: nested-malformed import document accepted (204), summary then 500 and persisted across restart; spec requires foreign document → 422, no state change. Checker's own probes 76/80 + 13/13 | — (no code changed by Checker) |
+| `01a88b75` — 06:30:37 | Builder → Checker | Rework: deep import validation + SHA-256 export checksum, startup state validation, tightened query/token selectors; smoke 87/87 | `3c759c4`; `stage-1/app.py`, `stage-1/smoke_test.py` |
+| `a613647d` — 06:31:20 | Checker → Builder, Planner | **PASS** on rework: smoke 87/87, probes 79/80 + 13/13 + 9/9 fresh adversarial import mutations (all 422, state unchanged) | `3c759c4` accepted as-is |
+
+Bidirectional @mention exchange in `room.json`: Builder → Checker (6
+messages) and Checker → Builder (3), plus Planner → Builder (3) and
+Checker → Planner (3) closing the loop.
 
 ## Design choices
 - Generic mandates: a mandate says how a seat works, never anything about the
