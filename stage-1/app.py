@@ -6,6 +6,8 @@ mutating response is sent, so every answered response survives an ungraceful
 restart. One global lock serializes request handling for concurrent safety.
 """
 import copy
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -392,8 +394,6 @@ def validate_token_body(body):
         parsed["target"] = ("team", valid_id(body["team_id"]))
     elif selectors == ["role"] and body["role"] in ("feed", "scanner"):
         parsed["target"] = (body["role"], None)
-    elif sorted(selectors) == ["role", "team_id"] and body["role"] == "team":
-        parsed["target"] = ("team", valid_id(body["team_id"]))
     elif selectors == ["feed"] and body["feed"] is True:
         parsed["target"] = ("feed", None)
     elif selectors == ["scanner"] and body["scanner"] is True:
@@ -555,6 +555,9 @@ def read_advisory(caller, params, query):
 
 def read_exposures(caller, params, query):
     scope, kind, team_id = caller
+    if not set(query).issubset({"deployment_id", "limit", "after"}) \
+            or any(len(values) != 1 for values in query.values()):
+        raise err422("unknown or repeated query parameter")
     dep_filter = query.get("deployment_id", [None])[0]
     if dep_filter is not None:
         dep = STATE["deployments"].get(dep_filter)
@@ -653,30 +656,272 @@ def validate_reset_body(body):
     return state
 
 
+def state_checksum(state):
+    canonical = json.dumps(state, sort_keys=True, separators=(",", ":"),
+                           ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def export_document():
-    return {"format": EXPORT_FORMAT, "version": 1, "state": copy.deepcopy(STATE)}
+    state = copy.deepcopy(STATE)
+    return {"format": EXPORT_FORMAT, "version": 1, "state": state,
+            "checksum": state_checksum(state)}
+
+
+def validate_state(incoming):
+    """Deep-validate a whole state document against every invariant the API
+    itself maintains. Anything the service could not have produced raises
+    422; the caller must not apply state until this returns."""
+    if not isinstance(incoming, dict):
+        raise err422("state must be an object")
+    exact_keys(incoming, list(empty_state().keys()))
+    state = incoming
+    highest = valid_day(state["highest_day"])
+
+    def day_le_highest(value):
+        day = valid_day(value)
+        if day > highest:
+            raise err422("day beyond highest accepted day")
+        return day
+
+    # teams / role tokens / token history
+    if not isinstance(state["teams"], dict):
+        raise err422("teams must be an object")
+    current_tokens = []
+    for team_id, team in state["teams"].items():
+        valid_id(team_id)
+        if not isinstance(team, dict):
+            raise err422("team must be an object")
+        exact_keys(team, ["token"])
+        current_tokens.append(valid_token(team["token"]))
+    role_tokens = [state["feed_token"], state["scanner_token"], state["ops_token"]]
+    if all(t is None for t in role_tokens):
+        if state["teams"] or state["deployments"] or state["reset_data"] is not None:
+            raise err422("uninitialised state with content")
+    else:
+        current_tokens += [valid_token(t) for t in role_tokens]
+    if len(set(current_tokens)) != len(current_tokens):
+        raise err422("duplicate current token")
+    if not isinstance(state["token_history"], list):
+        raise err422("token_history must be a list")
+    history = [valid_token(t) for t in state["token_history"]]
+    if len(set(history)) != len(history) or not set(current_tokens).issubset(history):
+        raise err422("token history inconsistent")
+
+    # releases first: scans/packages/plans cross-check against them
+    if not isinstance(state["releases"], dict):
+        raise err422("releases must be an object")
+    for pkg, versions in state["releases"].items():
+        valid_package(pkg)
+        if not isinstance(versions, dict) or not versions:
+            raise err422("release versions must be a non-empty object")
+        for version, day in versions.items():
+            valid_version(version)
+            day_le_highest(day)
+
+    def released(pkg, version):
+        return version in state["releases"].get(pkg, {})
+
+    # deployments
+    if not isinstance(state["deployments"], dict):
+        raise err422("deployments must be an object")
+    for dep_id, dep in state["deployments"].items():
+        valid_id(dep_id)
+        if not isinstance(dep, dict):
+            raise err422("deployment must be an object")
+        exact_keys(dep, ["team_id", "criticality", "windows", "packages", "last_scan_day"])
+        if dep["team_id"] not in state["teams"]:
+            raise err422("deployment team unknown")
+        valid_criticality(dep["criticality"])
+        valid_windows(dep["windows"])
+        if not isinstance(dep["packages"], dict):
+            raise err422("deployment packages must be an object")
+        for pkg, version in dep["packages"].items():
+            valid_package(pkg)
+            valid_version(version)
+            if not released(pkg, version):
+                raise err422("deployment runs unreleased version")
+        if dep["last_scan_day"] is not None:
+            day_le_highest(dep["last_scan_day"])
+
+    # advisories
+    if not isinstance(state["advisories"], dict):
+        raise err422("advisories must be an object")
+    for adv_id, adv in state["advisories"].items():
+        valid_id(adv_id)
+        if not isinstance(adv, dict):
+            raise err422("advisory must be an object")
+        exact_keys(adv, ["advisory_id", "package", "ranges", "severity",
+                         "likelihood", "published_day", "exploited_day"])
+        if adv["advisory_id"] != adv_id:
+            raise err422("advisory id mismatch")
+        valid_package(adv["package"])
+        if not isinstance(adv["ranges"], list) or not 1 <= len(adv["ranges"]) <= 10:
+            raise err422("advisory ranges malformed")
+        for rng in adv["ranges"]:
+            valid_range(rng)
+        if not is_int(adv["severity"]) or not 0 <= adv["severity"] <= 100:
+            raise err422("advisory severity malformed")
+        if not is_int(adv["likelihood"]) or not 0 <= adv["likelihood"] <= 1000:
+            raise err422("advisory likelihood malformed")
+        published = day_le_highest(adv["published_day"])
+        if adv["exploited_day"] is not None:
+            if day_le_highest(adv["exploited_day"]) < published:
+                raise err422("exploited before published")
+
+    # exposures, open and closed
+    def validate_exposure(record, closed):
+        if not isinstance(record, dict):
+            raise err422("exposure must be an object")
+        keys = ["deployment_id", "advisory_id", "package", "version",
+                "opened_day", "fix_by"] + (["closed_day"] if closed else [])
+        exact_keys(record, keys)
+        dep = state["deployments"].get(record["deployment_id"])
+        adv = state["advisories"].get(record["advisory_id"])
+        if dep is None or adv is None:
+            raise err422("exposure references unknown deployment or advisory")
+        if record["package"] != adv["package"]:
+            raise err422("exposure package mismatch")
+        valid_version(record["version"])
+        if not in_any_range(record["version"], adv["ranges"]):
+            raise err422("exposure version outside advisory ranges")
+        opened = day_le_highest(record["opened_day"])
+        if record["fix_by"] != opened + fix_by_offset(adv["severity"]):
+            raise err422("exposure fix_by inconsistent")
+        if closed:
+            if day_le_highest(record["closed_day"]) < opened:
+                raise err422("exposure closed before opened")
+        elif dep["packages"].get(record["package"]) != record["version"]:
+            raise err422("open exposure not currently run")
+
+    if not isinstance(state["exposures_open"], list) \
+            or not isinstance(state["exposures_closed"], list):
+        raise err422("exposures must be lists")
+    seen_open = set()
+    for record in state["exposures_open"]:
+        validate_exposure(record, closed=False)
+        pair = (record["deployment_id"], record["advisory_id"])
+        if pair in seen_open:
+            raise err422("duplicate open exposure")
+        seen_open.add(pair)
+    for record in state["exposures_closed"]:
+        validate_exposure(record, closed=True)
+
+    # plans
+    if not isinstance(state["plans"], dict):
+        raise err422("plans must be an object")
+    for day_key, plan in state["plans"].items():
+        if not isinstance(plan, dict):
+            raise err422("plan must be an object")
+        exact_keys(plan, ["day", "slots", "upgrades"])
+        if str(day_le_highest(plan["day"])) != day_key:
+            raise err422("plan day mismatch")
+        if not is_int(plan["slots"]) or not 0 <= plan["slots"] <= 1000:
+            raise err422("plan slots malformed")
+        if not isinstance(plan["upgrades"], list) or len(plan["upgrades"]) > plan["slots"]:
+            raise err422("plan upgrades malformed")
+        seen_upgrades = set()
+        for upgrade in plan["upgrades"]:
+            if not isinstance(upgrade, dict):
+                raise err422("upgrade must be an object")
+            exact_keys(upgrade, ["deployment_id", "package", "version"])
+            if upgrade["deployment_id"] not in state["deployments"]:
+                raise err422("upgrade deployment unknown")
+            valid_package(upgrade["package"])
+            valid_version(upgrade["version"])
+            if not released(upgrade["package"], upgrade["version"]):
+                raise err422("upgrade to unreleased version")
+            pair = (upgrade["deployment_id"], upgrade["package"])
+            if pair in seen_upgrades:
+                raise err422("duplicate upgrade")
+            seen_upgrades.add(pair)
+
+    # scans and changes (audit trail)
+    if not isinstance(state["scans"], list) or not isinstance(state["changes"], list):
+        raise err422("scans/changes must be lists")
+    for scan in state["scans"]:
+        if not isinstance(scan, dict):
+            raise err422("scan must be an object")
+        exact_keys(scan, ["deployment_id", "day", "packages"])
+        if scan["deployment_id"] not in state["deployments"]:
+            raise err422("scan deployment unknown")
+        day_le_highest(scan["day"])
+        parsed = validate_scan_body({"day": scan["day"], "packages": scan["packages"]})
+        for item in parsed["packages"]:
+            if not released(item["package"], item["version"]):
+                raise err422("scan of unreleased version")
+    for change in state["changes"]:
+        if not isinstance(change, dict):
+            raise err422("change must be an object")
+        exact_keys(change, ["deployment_id", "day"], optional=["criticality", "windows"])
+        if change["deployment_id"] not in state["deployments"]:
+            raise err422("change deployment unknown")
+        day_le_highest(change["day"])
+        validate_change_body({k: v for k, v in change.items() if k != "deployment_id"})
+
+    # idempotency records
+    if not isinstance(state["idempotency"], dict):
+        raise err422("idempotency must be an object")
+    valid_scopes = {"feed", "scanner", "ops"} | {f"team:{t}" for t in state["teams"]}
+    for scope, records in state["idempotency"].items():
+        if scope not in valid_scopes or not isinstance(records, dict):
+            raise err422("idempotency scope malformed")
+        for key, record in records.items():
+            if not isinstance(key, str) or not 1 <= len(key) <= 200:
+                raise err422("idempotency key malformed")
+            if not isinstance(record, dict):
+                raise err422("idempotency record must be an object")
+            exact_keys(record, ["path", "body", "status", "response"])
+            if not isinstance(record["path"], str) or not record["path"].startswith("/"):
+                raise err422("idempotency path malformed")
+            if not isinstance(record["body"], str):
+                raise err422("idempotency body malformed")
+            if not is_int(record["status"]) or not 200 <= record["status"] <= 499:
+                raise err422("idempotency status malformed")
+            if not isinstance(record["response"], dict):
+                raise err422("idempotency response malformed")
+
+    # reset document must itself be valid and describe the same roster
+    if state["reset_data"] is not None:
+        reset_state = validate_reset_body(state["reset_data"])
+        if set(reset_state["teams"]) != set(state["teams"]) \
+                or set(reset_state["deployments"]) != set(state["deployments"]) \
+                or any(reset_state["deployments"][d]["team_id"]
+                       != state["deployments"][d]["team_id"]
+                       for d in state["deployments"]):
+            raise err422("reset roster mismatch")
+        reset_tokens = [t["token"] for t in reset_state["teams"].values()] + \
+            [reset_state["feed_token"], reset_state["scanner_token"],
+             reset_state["ops_token"]]
+        if not set(reset_tokens).issubset(history):
+            raise err422("reset tokens not in history")
+    elif state["teams"] or state["deployments"]:
+        raise err422("roster without reset document")
+    return copy.deepcopy(state)
 
 
 def validate_import_body(body):
-    if not isinstance(body, dict) or body.get("format") != EXPORT_FORMAT \
-            or body.get("version") != 1 or not isinstance(body.get("state"), dict):
+    if not isinstance(body, dict):
         raise err422("not a document this service produced")
-    incoming = body["state"]
-    state = empty_state()
-    for key in state:
-        if key not in incoming:
-            raise err422("incomplete state document")
-        state[key] = incoming[key]
-    if not isinstance(state["teams"], dict) or not isinstance(state["deployments"], dict) \
-            or not isinstance(state["releases"], dict) or not isinstance(state["advisories"], dict) \
-            or not isinstance(state["exposures_open"], list) \
-            or not isinstance(state["exposures_closed"], list) \
-            or not isinstance(state["plans"], dict) or not isinstance(state["changes"], list) \
-            or not isinstance(state["scans"], list) or not isinstance(state["token_history"], list) \
-            or not isinstance(state["idempotency"], dict) or not is_int(state["highest_day"]) \
-            or state["highest_day"] < 0:
-        raise err422("malformed state document")
-    return copy.deepcopy(state)
+    exact_keys(body, ["format", "version", "state", "checksum"])
+    if body["format"] != EXPORT_FORMAT or body["version"] != 1 \
+            or not isinstance(body["checksum"], str):
+        raise err422("not a document this service produced")
+    # Deep validation first (foreign/malformed nested state -> 422), then the
+    # checksum proves the document is byte-for-byte one export produced.
+    state = validate_state(body["state"])
+    if not hmac.compare_digest(body["checksum"], state_checksum(body["state"])):
+        raise err422("checksum mismatch: not an exported document")
+    return state
+
+
+# A state file that fails deep validation (e.g. written by an older build
+# after a bad import) must not poison the service across restarts.
+try:
+    STATE = validate_state(STATE)
+except Exception as exc:
+    print(f"warning: persisted state invalid ({exc}); starting empty", file=sys.stderr)
+    STATE = empty_state()
 
 
 # -------------------------------------------------------------------- routing

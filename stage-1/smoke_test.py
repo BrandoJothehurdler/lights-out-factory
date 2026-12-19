@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Builder smoke tests: run the service, exercise the spec end to end."""
-import json, os, signal, subprocess, sys, tempfile, time, urllib.request, urllib.error
+import hashlib, json, os, signal, subprocess, sys, tempfile, time, urllib.request, urllib.error
 
 PORT = 18099
 BASE = f"http://127.0.0.1:{PORT}"
@@ -98,6 +98,8 @@ def main():
         check("exposures bad limit 422", call("GET", "/exposures?limit=0", token="tok-ops")[0], 422)
         check("exposures bad after 422", call("GET", "/exposures?after=x", token="tok-ops")[0], 422)
         check("exposures unknown dep filter 404", call("GET", "/exposures?deployment_id=nope", token="tok-ops")[0], 404)
+        check("exposures unknown query param 422", call("GET", "/exposures?bogus=1", token="tok-ops")[0], 422)
+        check("exposures repeated query param 422", call("GET", "/exposures?limit=1&limit=2", token="tok-ops")[0], 422)
         status, body = call("GET", "/summary", token="tok-ops")
         check("summary risk 3*75", body["risk"], 225)
         # plan on day 3 (d1 window ok, d2 window [1] excluded anyway): upgrade d1 libz
@@ -146,6 +148,8 @@ def main():
               {"team_id": "nope", "token": "tok-x", "day": 8}, token="tok-ops")[0], 404)
         check("token two selectors 422", call("POST", "/tokens",
               {"team_id": "t1", "feed": True, "token": "tok-y", "day": 8}, token="tok-ops")[0], 422)
+        check("token role+team_id two selectors 422", call("POST", "/tokens",
+              {"role": "team", "team_id": "t1", "token": "tok-z", "day": 8}, token="tok-ops")[0], 422)
         check("rotate feed via role", call("POST", "/tokens",
               {"role": "feed", "token": "tok-feed2", "day": 8}, token="tok-ops")[0], 200)
         check("old feed token 401", call("POST", "/releases",
@@ -169,6 +173,33 @@ def main():
         check("export 200", status, 200)
         summary_before = call("GET", "/summary", token="tok-ops")[1]
         check("foreign import 422", call("POST", "/_test/import", {"hello": 1})[0], 422)
+        # regression (Checker reject): marker + malformed nested state must be
+        # 422 with state unchanged, even with a recomputed checksum
+        def rechecksum(d):
+            d["checksum"] = hashlib.sha256(json.dumps(
+                d["state"], sort_keys=True, separators=(",", ":"),
+                ensure_ascii=False).encode()).hexdigest()
+            return d
+        for name, mutate in [
+                ("deployments garbage", lambda st: st.update(deployments={"d1": "garbage"})),
+                ("exposure dangling advisory", lambda st: st["exposures_open"].append(
+                    {"deployment_id": "d1", "advisory_id": "ZZ", "package": "libz",
+                     "version": "1.0.0", "opened_day": 2, "fix_by": 32})),
+                ("advisory severity string", lambda st: st["advisories"]["A1"].update(severity="high")),
+                ("highest_day bool", lambda st: st.update(highest_day=True)),
+                ("idempotency record garbage", lambda st: st.update(idempotency={"ops": {"k": 1}})),
+                ("extra state key", lambda st: st.update(surprise=1)),
+                ("fix_by tampered", lambda st: st["exposures_open"][0].update(fix_by=999))]:
+            bad_doc = rechecksum(json.loads(json.dumps(doc)))
+            mutate(bad_doc["state"]); rechecksum(bad_doc)
+            check(f"nested-malformed import ({name}) 422",
+                  call("POST", "/_test/import", bad_doc)[0], 422)
+            check(f"state unchanged after bad import ({name})",
+                  call("GET", "/summary", token="tok-ops")[1], summary_before)
+        tampered = json.loads(json.dumps(doc)); tampered["state"]["highest_day"] = 99
+        check("checksum-tampered import 422", call("POST", "/_test/import", tampered)[0], 422)
+        check("state unchanged after tampered import",
+              call("GET", "/summary", token="tok-ops")[1], summary_before)
         call("POST", "/_test/reset", reset)
         check("after reset summary day 0", call("GET", "/summary", token="tok-ops")[1]["day"], 0)
         check("import 204", call("POST", "/_test/import", doc)[0], 204)
