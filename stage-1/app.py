@@ -677,3 +677,197 @@ def validate_import_body(body):
             or state["highest_day"] < 0:
         raise err422("malformed state document")
     return copy.deepcopy(state)
+
+
+# -------------------------------------------------------------------- routing
+# (method, path pattern, allowed kinds, path-id check, validator, apply, idempotent)
+ROUTES = [
+    ("POST", r"^/releases$", ("feed",), None, validate_release_body, apply_release, True),
+    ("POST", r"^/advisories$", ("feed",), None, validate_advisory_body, apply_advisory, True),
+    ("POST", r"^/advisories/(?P<advisory_id>[^/]+)/exploited$", ("feed",), "advisory",
+     validate_day_only_body, apply_exploited, True),
+    ("GET", r"^/advisories/(?P<advisory_id>[^/]+)$", ("ops",), "advisory", None, read_advisory, False),
+    ("POST", r"^/deployments/(?P<deployment_id>[^/]+)/scans$", ("scanner",), "deployment",
+     validate_scan_body, apply_scan, True),
+    ("GET", r"^/deployments/(?P<deployment_id>[^/]+)$", ("team", "ops"), "deployment_own",
+     None, read_deployment, False),
+    ("POST", r"^/deployments/(?P<deployment_id>[^/]+)/changes$", ("ops",), "deployment",
+     validate_change_body, apply_change, True),
+    ("GET", r"^/exposures$", ("team", "ops"), None, None, read_exposures, False),
+    ("POST", r"^/plans$", ("ops",), None, validate_plan_body, apply_plan, True),
+    ("GET", r"^/summary$", ("ops",), None, None, read_summary, False),
+    ("POST", r"^/tokens$", ("ops",), None, validate_token_body, apply_token, True),
+]
+
+
+def canonical_body(raw, parsed, parse_failed):
+    if parse_failed:
+        return "RAW:" + raw.decode("utf-8", "replace")
+    return json.dumps(parsed, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def dispatch(method, path, query, headers, raw):
+    """Return (status, body-object-or-None). Check order per spec section 4:
+    token, permission, path ids, body, repeated key, stale_time, state."""
+    global STATE
+    if path == "/health" and method in ("GET", "HEAD"):
+        return 200, {"status": "ok"}
+    if path.startswith("/_test/"):
+        parsed, parse_failed = parse_body(raw)
+        if path == "/_test/reset" and method == "POST":
+            if parse_failed:
+                raise err422("malformed body")
+            STATE = validate_reset_body(parsed)
+            save_state()
+            return 204, None
+        if path == "/_test/export" and method == "GET":
+            return 200, export_document()
+        if path == "/_test/import" and method == "POST":
+            if parse_failed:
+                raise err422("malformed body")
+            STATE = validate_import_body(parsed)
+            save_state()
+            return 204, None
+        raise err404("unknown test endpoint")
+
+    route = None
+    params = {}
+    for candidate in ROUTES:
+        if candidate[0] != method:
+            continue
+        match = re.match(candidate[1], path)
+        if match:
+            route = candidate
+            params = {k: unquote(v) for k, v in match.groupdict().items()}
+            break
+    if route is None:
+        raise err404("unknown path")
+    _, _, kinds, path_check, validator, handler, idempotent = route
+
+    parsed, parse_failed = parse_body(raw)
+    canonical = canonical_body(raw, parsed, parse_failed)
+    key = headers.get("idempotency-key")
+    key_valid = isinstance(key, str) and 1 <= len(key) <= 200
+    caller = None
+    try:
+        # 1. token
+        auth = headers.get("authorization", "")
+        token = None
+        if isinstance(auth, str) and auth.lower().startswith("bearer "):
+            token = auth[7:].strip() or None
+        caller = resolve_caller(token)
+        if caller is None:
+            raise ApiError(401, "unauthenticated", "missing or unknown token")
+        scope, kind, team_id = caller
+        # 2. permission
+        if kind not in kinds:
+            raise ApiError(403, "forbidden", "caller may not make this call")
+        # 3. ids in the path
+        if path_check == "advisory" and params["advisory_id"] not in STATE["advisories"]:
+            raise err404("unknown advisory")
+        if path_check in ("deployment", "deployment_own"):
+            dep = STATE["deployments"].get(params["deployment_id"])
+            if dep is None or (path_check == "deployment_own"
+                               and kind == "team" and dep["team_id"] != team_id):
+                raise err404("unknown deployment")
+        if validator is None:  # read endpoint
+            return handler(caller, params, query)
+        # 4. body
+        if parse_failed:
+            raise err422("malformed body")
+        body = validator(parsed)
+        # 5. repeated key (header validity first: it gates the repeat check)
+        if idempotent and not key_valid:
+            raise err422("Idempotency-Key header of 1-200 characters required")
+        if idempotent:
+            record = STATE["idempotency"].get(scope, {}).get(key)
+            if record is not None:
+                if record["path"] == path and record["body"] == canonical:
+                    return record["status"], copy.deepcopy(record["response"])
+                raise ApiError(409, "idempotency_key_reuse",
+                               "key already used with a different request")
+        # 6. stale_time
+        if body["day"] < STATE["highest_day"]:
+            raise ApiError(409, "stale_time", "day is lower than the highest accepted day")
+        # 7. state
+        status, response = handler(body, params)
+        if status in (200, 201) and body["day"] > STATE["highest_day"]:
+            STATE["highest_day"] = body["day"]
+        if idempotent:
+            STATE["idempotency"].setdefault(scope, {})[key] = {
+                "path": path, "body": canonical, "status": status,
+                "response": copy.deepcopy(response)}
+        save_state()
+        return status, response
+    except ApiError as exc:
+        # A refusal is a completed response too: record it under the key so a
+        # repeat replays it, including after a restart (spec section 12).
+        if idempotent and caller is not None and key_valid \
+                and exc.code != "idempotency_key_reuse" \
+                and key not in STATE["idempotency"].get(caller[0], {}):
+            STATE["idempotency"].setdefault(caller[0], {})[key] = {
+                "path": path, "body": canonical, "status": exc.status,
+                "response": exc.body()}
+            save_state()
+        raise
+
+
+def parse_body(raw):
+    if not raw:
+        return None, True
+    try:
+        return json.loads(raw.decode("utf-8")), False
+    except Exception:
+        return None, True
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def _handle(self):
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        raw = self.rfile.read(length) if length > 0 else b""
+        split = urlsplit(self.path)
+        query = parse_qs(split.query, keep_blank_values=True)
+        headers = {k.lower(): v for k, v in self.headers.items()}
+        with LOCK:
+            try:
+                status, body = dispatch(self.command, split.path, query, headers, raw)
+            except ApiError as exc:
+                status, body = exc.status, exc.body()
+            except Exception as exc:  # never hang a request on a bug
+                print(f"internal error: {exc!r}", file=sys.stderr)
+                status, body = 500, {"error": {"code": "internal", "message": "internal error"}}
+        payload = b"" if body is None else json.dumps(body, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        if self.command != "HEAD" and payload:
+            self.wfile.write(payload)
+
+    do_GET = _handle
+    do_POST = _handle
+    do_HEAD = _handle
+    do_PUT = _handle
+    do_DELETE = _handle
+    do_PATCH = _handle
+
+
+def main():
+    port = int(os.environ.get("PORT", "8000"))
+    os.makedirs(STATE_DIR, exist_ok=True)
+    server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+    server.daemon_threads = True
+    print(f"listening on {port}, state dir {STATE_DIR}", flush=True)
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
